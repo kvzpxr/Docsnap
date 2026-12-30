@@ -1,0 +1,28 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.docsnap.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.docsnap.app'
+        minSdk 21
+        targetSdk 34
+        versionCode 3
+        versionName '1.2'
+    }
+
+    // Same key as Docsnap.apk, so your builds install over it and keep your scans.
+    signingConfigs {
+        docsnap {
+            storeFile rootProject.file('docsnap.keystore')
+            storePassword 'docsnap123'
+            keyAlias 'docsnap'
+            keyPassword 'docsnap123'
+        }
+    }
+    buildTypes {
+        debug { signingConfig signingConfigs.docsnap }
+        release { signingConfig signingConfigs.docsnap }
+    }
+}
