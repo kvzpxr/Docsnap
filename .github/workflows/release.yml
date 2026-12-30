@@ -1,0 +1,194 @@
+name: Auto Build and Release APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  models: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine next semantic version with AI
+        id: version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+
+          def run(cmd):
+              return subprocess.check_output(cmd, text=True).strip()
+
+          # Find latest semver tag or read current versionName from app/build.gradle
+          tags = run(["git", "tag", "--sort=-v:refname"]).splitlines()
+          latest_tag = next((t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t)), "")
+
+          if latest_tag:
+              current_version = latest_tag[1:]
+              log_range = f"{latest_tag}..HEAD"
+          else:
+              gradle_text = open("app/build.gradle", encoding="utf-8").read()
+              m = re.search(r"versionName\s+['\"]([^'\"]+)['\"]", gradle_text)
+              raw = m.group(1) if m else "1.0.0"
+              parts = (raw.split(".") + ["0", "0", "0"])[:3]
+              current_version = ".".join(str(int(p)) for p in parts)
+              log_range = "HEAD"
+
+          commits = run(["git", "log", log_range, "--pretty=format:%h %s"])
+          if latest_tag:
+              diff_stat = run(["git", "diff", "--stat", f"{latest_tag}..HEAD"])
+          else:
+              diff_stat = run(["git", "diff", "--stat", "--root", "HEAD"])[:4000]
+
+          major, minor, patch = [int(x) for x in current_version.split(".")]
+
+          def apply_bump(kind):
+              if kind == "major":
+                  return f"{major + 1}.0.0"
+              if kind == "minor":
+                  return f"{major}.{minor + 1}.0"
+              return f"{major}.{minor}.{patch + 1}"
+
+          bump = "patch"
+          notes = "Automated release build."
+
+          prompt = (
+              "You are a release manager determining the next Semantic Versioning number (x.y.z).\n"
+              f"Current version: {current_version}\n"
+              f"Commits since last release:\n{commits}\n\n"
+              f"Diff summary:\n{diff_stat}\n\n"
+              "Rules:\n"
+              "- major (x): breaking changes, major architecture rewrite, incompatible changes\n"
+              "- minor (y): new features, new tools/screens, significant enhancements\n"
+              "- patch (z): bug fixes, docs, styling tweaks, workflow/config/maintenance updates\n\n"
+              'Respond ONLY with valid JSON: {"bump": "major"|"minor"|"patch", "notes": "concise markdown bullet list of changes"}'
+          )
+
+          token = os.environ.get("GITHUB_TOKEN", "")
+          if token:
+              try:
+                  payload = json.dumps({
+                      "model": "openai/gpt-4o-mini",
+                      "temperature": 0,
+                      "messages": [
+                          {"role": "system", "content": "Return strict JSON only."},
+                          {"role": "user", "content": prompt},
+                      ],
+                  }).encode("utf-8")
+                  req = urllib.request.Request(
+                      "https://models.github.ai/inference/chat/completions",
+                      data=payload,
+                      headers={
+                          "Authorization": f"Bearer {token}",
+                          "Content-Type": "application/json",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                      content = data["choices"][0]["message"]["content"].strip()
+                      content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.S)
+                      parsed = json.loads(content)
+                      if parsed.get("bump") in ("major", "minor", "patch"):
+                          bump = parsed["bump"]
+                      if parsed.get("notes"):
+                          notes = str(parsed["notes"]).strip()
+              except Exception as exc:
+                  print(f"AI version lookup failed ({exc}); using fallback rules.")
+                  lower_commits = commits.lower()
+                  if "breaking" in lower_commits:
+                      bump = "major"
+                  elif any(k in lower_commits for k in ("add ", "new ", "feature", "support ")):
+                      bump = "minor"
+                  else:
+                      bump = "patch"
+                  bullet_lines = [f"- {line}" for line in commits.splitlines()[:20] if line.strip()]
+                  notes = "\n".join(bullet_lines) if bullet_lines else notes
+
+          next_version = apply_bump(bump)
+          nx, ny, nz = [int(x) for x in next_version.split(".")]
+          version_code = nx * 10000 + ny * 100 + nz
+
+          print(f"Current version: {current_version}")
+          print(f"Selected bump: {bump}")
+          print(f"Next version: {next_version} (versionCode {version_code})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={next_version}\n")
+              out.write(f"version_code={version_code}\n")
+              out.write(f"tag=v{next_version}\n")
+              out.write("notes<<EOF\n")
+              out.write(f"{notes}\n")
+              out.write("EOF\n")
+          PY
+
+      - name: Apply version to app/build.gradle
+        run: |
+          python3 - <<'PY'
+          import re
+          path = "app/build.gradle"
+          text = open(path, encoding="utf-8").read()
+          text = re.sub(r"versionCode\s+\d+", "versionCode ${{ steps.version.outputs.version_code }}", text)
+          text = re.sub(r"versionName\s+['\"][^'\"]+['\"]", "versionName '${{ steps.version.outputs.version }}'", text)
+          open(path, "w", encoding="utf-8").write(text)
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > docsnap.keystore
+          elif [ ! -f docsnap.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore docsnap.keystore \
+              -alias docsnap \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass docsnap123 \
+              -keypass docsnap123 \
+              -dname "CN=Docsnap, OU=App, O=Docsnap, L=Unknown, ST=Unknown, C=US"
+          fi
+
+      - name: Build release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Prepare release APK artifact
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          cp "$APK_PATH" "Docsnap-${{ steps.version.outputs.tag }}.apk"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Docsnap ${{ steps.version.outputs.tag }}
+          body: ${{ steps.version.outputs.notes }}
+          files: Docsnap-${{ steps.version.outputs.tag }}.apk
