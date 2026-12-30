@@ -1,0 +1,3 @@
+{ "version": "2.0.0", "tasks": [ { "label": "Build APK", "type": "shell",
+  "command": "./gradlew assembleDebug", "windows": { "command": ".\\gradlew.bat assembleDebug" },
+  "group": { "kind": "build", "isDefault": true }, "problemMatcher": [] } ] }
